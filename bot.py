@@ -16,6 +16,19 @@ ERROR_REPLY = CONFIG["error_reply"]
 
 ollama_client = ollama.Client(host=OLLAMA_HOST)
 
+# '@name', '@!e9d66b4e' or '@[name with spaces]', but not an e-mail address
+MENTION_PATTERN = re.compile(r"(?<![\w@])@(?:\[([^\]\r\n]+)\]|([\w!][\w-]*))")
+
+
+def mentioned_names(text: str) -> List[str]:
+    """The lowercased names a message mentions."""
+    return [(bracketed or plain).lower() for bracketed, plain in MENTION_PATTERN.findall(text)]
+
+
+def bot_names(*names: str) -> set[str]:
+    """Every name that mentions the bot: the configured mention words plus the radio's own names."""
+    return {token.lower().removeprefix("@").strip("[]") for token in BOT_MENTIONS} | {n.lower() for n in names if n}
+
 
 def build_system_prompt(metadata: Dict[str, Any], max_chars: int, background: str = "") -> str:
     """The instructions every network shares, around the background and events of the community this network serves."""

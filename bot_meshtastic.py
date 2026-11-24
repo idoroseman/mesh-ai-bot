@@ -1,5 +1,42 @@
+import argparse
+import os
+import sys
+import threading
 import time
-from typing import Any, Dict
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List
+
+
+def ble_scan() -> None:
+    """Print the name and address of every Meshtastic radio advertising over Bluetooth, to put in device.ble."""
+    from meshtastic.ble_interface import BLEInterface
+
+    print("🔎 Scanning for Meshtastic Bluetooth radios (10s)...")
+    devices = BLEInterface.scan()
+    if not devices:
+        print("No Meshtastic radios found. Is Bluetooth on in the radio, and is it free (not connected to a phone)?")
+    for device in devices:
+        print(f"  {device.name}  {device.address}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Meshtastic AI bot")
+    parser.add_argument("--config", help="config file for this radio, e.g. config_meshtastic_430 (.json is optional)")
+    parser.add_argument("--ble-scan", action="store_true", help="list nearby Meshtastic Bluetooth radios and exit")
+    args = parser.parse_args()
+    if args.ble_scan:
+        ble_scan()
+        sys.exit(0)
+    if not args.config:
+        print("Missing --config: give this radio's config file, e.g. bot_meshtastic.py --config config_meshtastic_430")
+        sys.exit(1)
+    return args
+
+
+# config.py loads the --config file as soon as it is imported (by bot and tools too), so check for it first.
+# Tests import this module without arguments, so only check when run as a script.
+if __name__ == "__main__":
+    parse_args()
 
 import meshtastic.ble_interface
 import meshtastic.serial_interface
@@ -8,38 +45,100 @@ from meshtastic.mesh_interface import MeshInterface
 from meshtastic.protobuf import mesh_pb2, portnums_pb2
 from pubsub import pub
 
-from bot import BOT_MENTIONS, MODEL_NAME, count_sent, generate_bot_reply
-from config import CONFIG
+from bot import MODEL_NAME, bot_names, count_sent, generate_bot_reply, mentioned_names
+from config import CONFIG, CONFIG_FILE
+from status_server import STATUS_PORT, StatusServer
 from tools_meshtastic import MeshtasticTools, node_id_of
 
-MESHTASTIC_PORT = CONFIG["meshtastic_port"]  # e.g. /dev/cu.usbmodem1101 or COM16
+# Settings come from the file given with --config (e.g. config_meshtastic_430), one per radio
+DEVICE = CONFIG.get("device", {})
+MESHTASTIC_PORT = DEVICE.get("port", "")  # e.g. /dev/cu.usbmodem1101 or COM16
 # The radio's Bluetooth name or address, e.g. "Meshtastic_6b4e"; when set, it is used instead of the serial port
-MESHTASTIC_BLE = CONFIG.get("meshtastic_ble", "")
+MESHTASTIC_BLE = DEVICE.get("ble", "")
+
+# The bot answers every message on these channels unless another user is mentioned; elsewhere only a bot mention
+WATCHED_CHANNELS = CONFIG.get("channels", [])
 
 MAX_MESSAGE_BYTES = CONFIG["max_message_bytes"]
 MAX_REPLY_PARTS = CONFIG["max_reply_parts"]
 PART_DELAY_SECONDS = CONFIG["part_delay_seconds"]
 
+# Seconds to wait for the radio to disconnect on shutdown; a Bluetooth disconnect can hang in BlueZ
+CLOSE_TIMEOUT_SECONDS = 10
+
 # Set by main() once the radio is connected; the receive callback needs it
 tools: MeshtasticTools | None = None
 
+# The receive callback runs on the radio library's reader thread, so replies are generated on this worker instead,
+# one at a time, while the radio keeps receiving
+REPLY_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reply")
 
-def mentions_bot(text: str, bot_id: str) -> bool:
-    """On a channel the bot only answers messages that call it, e.g. '@bot' or '@!e9d66b4e'."""
-    lowered = f" {text.lower()} "
-    # The Meshtastic apps write a mention as '@' followed by the node id
-    return f"@{bot_id}" in lowered or any(token in lowered for token in BOT_MENTIONS)
+
+def normalize_channel(name: str) -> str:
+    return name.strip().lstrip("#").lower()
+
+
+def mentions(text: str, long_name: str = "") -> list[str]:
+    """The names a message mentions. A long name can hold spaces, so '@Club Bot' is found by the name itself."""
+    found = []
+    if long_name and f"@{long_name.lower()}" in text.lower():
+        found.append(long_name.lower())
+        start = text.lower().index(f"@{long_name.lower()}")
+        text = text[:start] + text[start + len(long_name) + 1:]
+    return found + mentioned_names(text)
+
+
+def should_answer(text: str, channel_name: str, is_direct: bool, user: Dict[str, Any] | None = None) -> bool:
+    """Answer direct messages and watched channels, except channel messages mentioning someone else;
+    on any other channel only messages mentioning the bot, e.g. '@bot', '@!e9d66b4e' or its short or long name.
+    user is the radio's own user record, with its id, shortName and longName."""
+    if not text or not text.strip():
+        return False
+    if is_direct:
+        return True
+    user = user or {}
+    names = bot_names(user.get("id", ""), user.get("shortName", ""), user.get("longName", ""))
+    found = mentions(text, user.get("longName", ""))
+    if normalize_channel(channel_name) in {normalize_channel(c) for c in WATCHED_CHANNELS}:
+        return all(name in names for name in found)
+    return any(name in names for name in found)
+
+
+def send_reply(send: Callable[[str], Any], parts: List[str]) -> None:
+    """Send the parts in order, and stop at the first one the radio fails to send."""
+    for idx, part in enumerate(parts):
+        if idx:
+            time.sleep(PART_DELAY_SECONDS)
+        print(f"📤 Replying: {part}")
+        try:
+            send(part)
+        except Exception as exc:
+            print(f"❌ Error sending reply: {exc!r}")
+            tools.counters["send_errors"] += 1
+            return
+        count_sent(parts, tools)
+
+
+def answer(text: str, metadata: Dict[str, Any], max_bytes: int, send: Callable[[str], Any]) -> None:
+    """Generate the reply and send it; runs on the reply worker."""
+    try:
+        reply = generate_bot_reply(text, metadata, max_bytes, MAX_REPLY_PARTS, tools)
+        send_reply(send, reply)
+        tools.counters["replies_sent"] += 1
+    except Exception as exc:
+        print(f"❌ Error answering message: {exc!r}")
 
 
 def on_receive_packet(packet: Dict[str, Any], interface: MeshInterface) -> None:
-    """Answer text messages sent to the bot directly, or mentioning it on the primary channel."""
+    """Answer direct messages, watched channels and mentions of the bot; the reply is made on the reply worker."""
     try:
-        if packet.get("decoded", {}).get("portnum") != "TEXT_MESSAGE_APP":
-            return
         channel = packet.get("channel", 0)
         my_num = interface.myInfo.my_node_num
-        # Only the primary channel, and never the bot's own messages
-        if channel != 0 or packet.get("from") == my_num:
+        # Never the bot's own messages
+        if packet.get("from") == my_num:
+            return
+        if packet.get("decoded", {}).get("portnum") != "TEXT_MESSAGE_APP":
+            tools.record_packet(packet)
             return
 
         text = packet["decoded"].get("text", "")
@@ -55,25 +154,43 @@ def on_receive_packet(packet: Dict[str, Any], interface: MeshInterface) -> None:
             tools.record("channel message", f"from {sender} on {channel_name}")
         tools.counters["messages_received"] += 1
 
-        if not is_direct and not mentions_bot(text, f"!{my_num:08x}"):
+        me = (interface.getMyNodeInfo() or {}).get("user", {}) or {"id": f"!{my_num:08x}"}
+        if not should_answer(text, channel_name, is_direct, me):
             return
 
         metadata = {**packet, "user": sender, "channel": channel_name}
         # On the channel the reply starts with a mention of the sender, written like the apps do: '@!<node id>'
         mention = "" if is_direct else f"@{node_id_of(packet)} "
-        reply = generate_bot_reply(text, metadata, MAX_MESSAGE_BYTES - len(mention), MAX_REPLY_PARTS, tools)
-        for idx, part in enumerate(reply):
-            if idx:
-                time.sleep(PART_DELAY_SECONDS)
-            print(f"📤 Replying: {part}")
-            if is_direct:
-                interface.sendText(text=part, destinationId=packet["from"])
-            else:
-                interface.sendText(text=mention + part, channelIndex=channel)
-            count_sent(reply, tools)
-        tools.counters["replies_sent"] += 1
+        if is_direct:
+            send = lambda part: interface.sendText(text=part, destinationId=packet["from"])
+        else:
+            send = lambda part: interface.sendText(text=mention + part, channelIndex=channel)
+        REPLY_WORKER.submit(answer, text, metadata, MAX_MESSAGE_BYTES - len(mention), send)
     except Exception as exc:
         print(f"❌ Error processing packet: {exc!r}")
+
+
+def on_connection_lost(interface: MeshInterface) -> None:
+    print("⚠️ Lost the connection to the radio")
+    tools.record("radio disconnected")
+
+
+def on_connection_established(interface: MeshInterface) -> None:
+    tools.record("radio connected")
+
+
+def close_radio(interface: MeshInterface, timeout: float = CLOSE_TIMEOUT_SECONDS) -> bool:
+    """Disconnect from the radio, giving up after timeout seconds or a second Ctrl+C; True when it closed."""
+    closer = threading.Thread(target=interface.close, name="close-radio", daemon=True)
+    closer.start()
+    try:
+        closer.join(timeout)
+    except KeyboardInterrupt:
+        pass
+    if closer.is_alive():
+        print("⚠️ The radio did not disconnect in time; exiting anyway")
+        return False
+    return True
 
 
 def connect() -> MeshInterface:
@@ -95,11 +212,13 @@ def announce(interface: MeshInterface, user: Dict[str, Any]) -> None:
 def main() -> int:
     global tools
 
+    print(f"⚙️ Using config {CONFIG_FILE}")
     if not MESHTASTIC_BLE and not MESHTASTIC_PORT:
-        print("Set meshtastic_ble or meshtastic_port in config.json to reach your Meshtastic radio.")
+        print(f"Set device.ble or device.port in {CONFIG_FILE} to reach your Meshtastic radio.")
         return 1
 
     interface = connect()
+    status_server = None
     try:
         local_user = (interface.getMyNodeInfo() or {}).get("user", {})
         local_id = local_user.get("id") or f"!{interface.myInfo.my_node_num:08x}"
@@ -109,13 +228,27 @@ def main() -> int:
 
         tools = MeshtasticTools(interface, MODEL_NAME)
         pub.subscribe(on_receive_packet, "meshtastic.receive")
+        pub.subscribe(on_connection_lost, "meshtastic.connection.lost")
+        pub.subscribe(on_connection_established, "meshtastic.connection.established")
+
+        if STATUS_PORT:
+            name = local_user.get("longName", "")
+            status_server = StatusServer(tools, None, lambda: {"contacts": tools.heard_contacts()}, None, name)
+            status_server.start()
         print("🟢 Listening for mesh messages... Press Ctrl+C to exit.")
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
         print("\n🛑 Shutting down...")
     finally:
-        interface.close()
+        if status_server:
+            status_server.stop()
+        # Drop replies still waiting; the one being generated finishes, but its send fails once the radio is closed
+        REPLY_WORKER.shutdown(wait=False, cancel_futures=True)
+        if not close_radio(interface):
+            # The hung disconnect, or a reply still being generated, would keep the process alive at exit
+            sys.stdout.flush()
+            os._exit(0)
     return 0
 
 

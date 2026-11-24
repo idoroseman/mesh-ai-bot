@@ -8,8 +8,8 @@ from config import CONFIG
 
 MAX_BACKGROUND_CHARS = CONFIG["max_background_chars"]
 MAX_TOOL_RESULT_CHARS = CONFIG["max_tool_result_chars"]
-MAX_LISTED_CONTACTS = CONFIG["max_listed_contacts"]
-MAX_NETWORK_EVENTS = CONFIG["max_network_events"]
+MAX_LISTED_CONTACTS = CONFIG.get("max_listed_contacts", 25)
+MAX_NETWORK_EVENTS = CONFIG.get("max_network_events", 100)
 DEFAULT_MAX_CHANNELS = 8
 
 CONTACT_TYPES = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}

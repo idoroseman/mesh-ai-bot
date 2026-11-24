@@ -15,8 +15,10 @@ log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
 
 # A status page for the running bot; 0 turns it off. It has no login, so keep the host on a trusted network
-STATUS_PORT = CONFIG.get("status_port", 8080)
-STATUS_HOST = CONFIG.get("status_host", "0.0.0.0")
+# A sectioned config sets them as status.port and status.host; the flat config.json as status_port and status_host
+STATUS = CONFIG.get("status", {})
+STATUS_PORT = STATUS.get("port", CONFIG.get("status_port", 8080))
+STATUS_HOST = STATUS.get("host", CONFIG.get("status_host", "0.0.0.0"))
 HEALTH_TIMEOUT_SECONDS = 15
 # Tabs that read the radio; the rest come from the bot's own state
 HEALTH_TABS = ("bot", "radio")

@@ -21,8 +21,8 @@
   {% if health.radio %}
   <table>
     {% for key, value in health.radio.items() %}<tr><th>{{ key }}</th><td>{{ value }}</td></tr>{% endfor %}
-    {% for group in ("firmware", "core", "signal", "packets") if health[group] %}
-      {% for key, value in health[group].items() %}<tr><th>{{ group }} {{ key }}</th><td>{{ value }}</td></tr>{% endfor %}
+    {% for group, values in health.items() if values is mapping and group not in ("radio", "counters") %}
+      {% for key, value in values.items() %}<tr><th>{{ group }} {{ key }}</th><td>{{ value }}</td></tr>{% endfor %}
     {% endfor %}
   </table>
   {% else %}

@@ -93,7 +93,7 @@ async def probe_forever(meshcore: MeshCore) -> None:
             print("Probing repeaters...")
             for contact in select_repeaters(meshcore.contacts, PROBE_REPEATERS):
                 record = await probe_repeater(meshcore, contact)
-                #print(f"Probed repeater {record['repeater']}: {record.get('error', 'ok')}")
+                print(f"Probed repeater {record['repeater']}: {record.get('error', 'ok')}")
                 write_probe_row(PROBE_FILE, record)
         except Exception as exc:
             print(f"Repeater probe failed: {exc!r}")
@@ -133,6 +133,8 @@ def latest_rows(path: str = PROBE_FILE) -> List[Dict[str, Any]]:
 HISTORY_COLUMNS = {
     "battery": "status_bat",
     "voltage": "telemetry_voltage_1",
+    "voltage_2": "telemetry_voltage_2",
+    "current_2": "telemetry_current_2",
     "temperature": "telemetry_temperature_1",
 }
 
@@ -145,7 +147,7 @@ def number(value: str | None) -> float | None:
 
 
 def history(path: str = PROBE_FILE) -> List[Dict[str, Any]]:
-    """Every probe that has a battery, voltage or temperature reading, grouped by repeater, oldest first."""
+    """Every probe with a plotted reading, grouped by repeater, oldest first."""
     series: Dict[str, List[Dict[str, Any]]] = {}
     try:
         with open(path, newline="", encoding="utf-8") as f:

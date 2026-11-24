@@ -1,0 +1,29 @@
+{
+  "device": {
+    "ble": "7C:4F:AD:1A:B9:85"
+  },
+  "ai": {
+    "ollama_host": "http://10.0.0.169:11434",
+    "model_name": "gemma4:latest"
+  },
+  "bot": {
+    "max_message_bytes": 140,
+    "max_reply_parts": 3,
+    "part_delay_seconds": 3,
+    "bot_language": "Hebrew",
+    "error_reply": "הבוט מחובר, אבל התגובה לא נוצרה כרגע.",
+    "background_path": "background_meshtastic_915.md",
+    "max_background_chars": 12000
+  },
+  "mentions": [
+    "@bot",
+    "@בוט"
+  ],
+  "tools": {
+    "max_tool_rounds": 3,
+    "max_tool_result_chars": 3000
+  },
+  "status": {
+    "port": 8081
+  }
+}

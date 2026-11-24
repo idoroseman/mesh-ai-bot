@@ -798,6 +798,29 @@ class LatestRowsTest(unittest.TestCase):
         self.assertLess(series[0]["points"][0]["t"], series[0]["points"][1]["t"])
         self.assertEqual(series[1]["points"][0], {**series[1]["points"][0], "battery": None, "temperature": 31.5})
 
+    def test_history_includes_channel_two_without_other_readings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "probe.csv")
+            repeater_telemetry.write_probe_row(path, {
+                "time": "2026-11-17T10:00:00", "repeater": "Relay",
+                "telemetry": [{"channel": 1, "type": "voltage", "value": 4.1}],
+            })
+            repeater_telemetry.write_probe_row(path, {
+                "time": "2026-11-17T11:00:00", "repeater": "Relay",
+                "telemetry": [
+                    {"channel": 2, "type": "voltage", "value": 12.34},
+                    {"channel": 2, "type": "current", "value": 0},
+                ],
+            })
+            points = repeater_telemetry.history(path)[0]["points"]
+        self.assertEqual(len(points), 2)
+        self.assertEqual(points[0]["voltage"], 4.1)
+        self.assertIsNone(points[0]["voltage_2"])
+        self.assertIsNone(points[0]["current_2"])
+        self.assertIsNone(points[1]["voltage"])
+        self.assertEqual(points[1]["voltage_2"], 12.34)
+        self.assertEqual(points[1]["current_2"], 0.0)
+
 
 class BotEndToEndTest(QuietTestCase):
     """Runs main() itself with the radio and the model replaced by fakes."""
@@ -1064,6 +1087,74 @@ class MeshtasticToolsTest(QuietTestCase):
         self.assertEqual(self.tools.call("nope", {}, {}), "Unknown tool: nope")
         self.assertTrue(self.tools.call("list_channels", {"extra": 1}, {}).startswith("Tool error:"))
 
+    def test_bot_health_reports_connection_firmware_and_packet_stats(self):
+        import threading
+        from meshtastic.protobuf import mesh_pb2
+        self.radio.isConnected = threading.Event()
+        self.radio.isConnected.set()
+        self.radio.metadata = mesh_pb2.DeviceMetadata(firmware_version="2.6.11", hw_model="HELTEC_V3")
+        self.radio.nodes["!e9d66b4e"]["localStats"] = {"numPacketsTx": 12, "noiseFloor": -110}
+        self.radio.getMyNodeInfo = lambda: self.radio.nodes["!e9d66b4e"]
+        health = self.tools.bot_health()
+        self.assertTrue(health["radio_connected"])
+        self.assertEqual(health["firmware"], {"firmwareVersion": "2.6.11", "hwModel": "HELTEC_V3"})
+        self.assertEqual(health["packets"]["noiseFloor"], -110)
+        self.radio.isConnected.clear()
+        self.assertFalse(self.tools.bot_health()["radio_connected"])
+
+    def test_heard_contacts_lists_heard_nodes_most_recent_first(self):
+        self.radio.nodes["!00000002"]["deviceMetrics"] = {"batteryLevel": 70}
+        rows = self.tools.heard_contacts()
+        self.assertEqual([r["name"] for r in rows], ["ClubBot", "Carmel RPT", "4X1ABC"])
+        self.assertEqual(rows[1], {
+            "name": "Carmel RPT", "short": "CRM", "type": "repeater", "role": "router_late",
+            "hops": "unknown", "snr": "", "battery": 70, "heard": "1m ago",
+        })
+
+    def test_record_packet_tells_new_nodes_from_known_ones(self):
+        # Started after setUp filled the radio's database, so Carmel RPT is known
+        self.tools = MeshtasticTools(self.radio, "test-model")
+        self.tools.record_packet(node_info_packet(9, "Newcomer", "NEW"))
+        self.tools.record_packet(node_info_packet(9, "Newcomer", "NEW"))
+        self.tools.record_packet(node_info_packet(2, "Carmel RPT", "CRM"))
+        self.tools.record_packet({"from": 9, "decoded": {"portnum": "POSITION_APP"}})
+        self.tools.record_packet({"from": 9, "decoded": {"portnum": "ROUTING_APP"}})
+        events = self.tools.recent_network_events()
+        self.assertEqual(len(events), 4)
+        for event, expected in zip(events, (
+            "position from Newcomer", "node info from Carmel RPT", "node info from Newcomer", "new node from Newcomer",
+        )):
+            self.assertIn(expected, event)
+
+
+class MeshtasticStatusPageTest(QuietTestCase):
+    def setUp(self):
+        super().setUp()
+        self.radio = FakeMeshtastic()
+        self.radio.add_node(2, "Carmel RPT", "CRM", {"role": "ROUTER"}, lastHeard=int(time.time()) - 60)
+        self.tools = MeshtasticTools(self.radio, "test-model")
+        self.tools.record_packet(node_info_packet(9, "Newcomer", "NEW"))
+        server = status_server.StatusServer(self.tools, None, lambda: {"contacts": self.tools.heard_contacts()}, None, "ClubBot")
+        self.client = server.app.test_client()
+
+    def test_pages_show_health_contacts_and_events(self):
+        body = self.client.get("/api/status").get_json()
+        self.assertEqual(body["health"]["radio"]["name"], "ClubBot")
+        self.assertIn("new node from Newcomer", body["events"][0])
+        self.assertEqual(body["extra"]["contacts"][1]["name"], "Carmel RPT")
+        for path, expected in (("/", "test-model"), ("/radio", "EU_868"), ("/contacts", "Carmel RPT"), ("/events", "Newcomer")):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200, path)
+            self.assertIn(expected, response.get_data(as_text=True), path)
+        self.assertEqual(self.client.get("/graphs").status_code, 404)
+
+    def test_port_comes_from_the_status_section(self):
+        with mock.patch.dict(status_server.CONFIG, {"status": {"port": 8081}}):
+            import importlib
+            module = importlib.reload(status_server)
+            self.addCleanup(importlib.reload, status_server)
+            self.assertEqual(module.STATUS_PORT, 8081)
+
 
 class MeshtasticEndToEndTest(QuietTestCase):
     """Feeds packets to the receive callback with the radio and the model replaced by fakes."""
@@ -1072,6 +1163,8 @@ class MeshtasticEndToEndTest(QuietTestCase):
         super().setUp()
         self.radio = FakeMeshtastic()
         self.model = FakeOllama()
+        # A node the radio already knew when the bot started
+        self.radio.add_node(USER_NUM, "4X1ABC", "ABC")
         for patcher in (
             mock.patch.object(bot_meshtastic, "tools", MeshtasticTools(self.radio, "test-model"), create=True),
             mock.patch.object(bot_meshtastic, "PART_DELAY_SECONDS", 0),
@@ -1080,10 +1173,11 @@ class MeshtasticEndToEndTest(QuietTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.tools = bot_meshtastic.tools
-        self.radio.add_node(USER_NUM, "4X1ABC", "ABC")
 
     def receive(self, packet):
         bot_meshtastic.on_receive_packet(packet, self.radio)
+        # Wait for the reply worker to finish whatever the packet queued
+        bot_meshtastic.REPLY_WORKER.submit(lambda: None).result(timeout=10)
 
     def test_answers_a_mention_on_the_channel_with_a_mention(self):
         self.model.script = [tool_request("link_test"), answer("received, 2 hops")]
@@ -1102,6 +1196,36 @@ class MeshtasticEndToEndTest(QuietTestCase):
         self.assertEqual(self.model.requests, [])
         self.assertEqual(self.radio.sent, [])
 
+    def test_answers_a_mention_by_short_or_long_name(self):
+        self.radio.getMyNodeInfo = lambda: {"num": BOT_NUM, "user": {"id": "!e9d66b4e", "longName": "Club Bot", "shortName": "CB"}}
+        for text in ("@CB hi", "hi @Club Bot, status?"):
+            with self.subTest(text=text):
+                self.radio.sent.clear()
+                self.model.script = [answer("hi")]
+                self.receive(text_packet(text))
+                self.assertEqual(self.radio.sent, [(None, 0, "@!0a0b0c0d hi")])
+
+    def test_answers_a_mention_on_a_secondary_channel(self):
+        self.radio.localNode.channels[1] = channel_pb2.Channel(index=1, role=channel_pb2.Channel.Role.SECONDARY)
+        self.radio.localNode.channels[1].settings.name = "Local"
+        self.model.script = [answer("hi")]
+        self.receive(text_packet("@bot hello", channel=1))
+        self.assertEqual(self.radio.sent, [(None, 1, "@!0a0b0c0d hi")])
+
+    def test_answers_everything_on_a_watched_channel_except_mentions_of_others(self):
+        self.radio.localNode.channels[1] = channel_pb2.Channel(index=1, role=channel_pb2.Channel.Role.SECONDARY)
+        self.radio.localNode.channels[1].settings.name = "bot"
+        with mock.patch.object(bot_meshtastic, "WATCHED_CHANNELS", ["#bot"]):
+            self.model.script = [answer("hi")]
+            self.receive(text_packet("what is the weather", channel=1))
+            self.assertEqual(self.radio.sent, [(None, 1, "@!0a0b0c0d hi")])
+            self.receive(text_packet("@alice did you hear me?", channel=1))
+            self.receive(text_packet("@!0a0b0c0d ok", channel=1))
+            self.assertEqual(len(self.radio.sent), 1)
+            # The primary channel is not watched
+            self.receive(text_packet("what is the weather"))
+            self.assertEqual(len(self.radio.sent), 1)
+
     def test_answers_a_direct_message(self):
         self.model.script = [answer("shalom")]
         self.receive(text_packet("hi", to=BOT_NUM))
@@ -1116,6 +1240,47 @@ class MeshtasticEndToEndTest(QuietTestCase):
             self.assertTrue(text.startswith("@!0a0b0c0d "))
             self.assertLessEqual(bot.byte_len(text), bot_meshtastic.MAX_MESSAGE_BYTES)
 
+    def test_replies_on_the_worker_without_blocking_the_receive_thread(self):
+        import threading
+        release = threading.Event()
+        threads = []
+
+        def slow_reply(*args):
+            threads.append(threading.current_thread().name)
+            release.wait(5)
+            return ["hi"]
+
+        with mock.patch.object(bot_meshtastic, "generate_bot_reply", side_effect=slow_reply):
+            bot_meshtastic.on_receive_packet(text_packet("one", to=BOT_NUM), self.radio)
+            bot_meshtastic.on_receive_packet(text_packet("two", to=BOT_NUM), self.radio)
+            # Both messages were taken in while the first reply is still being generated
+            self.assertEqual(self.tools.counters["messages_received"], 2)
+            self.assertEqual(self.radio.sent, [])
+            release.set()
+            bot_meshtastic.REPLY_WORKER.submit(lambda: None).result(timeout=10)
+        self.assertEqual(self.radio.sent, [(USER_NUM, 0, "hi"), (USER_NUM, 0, "hi")])
+        self.assertTrue(all(name.startswith("reply") for name in threads))
+
+    def test_stops_sending_parts_after_a_failed_send(self):
+        self.model.script = [answer("מילה " * 200)]
+        sent = []
+
+        def flaky_send(text, destinationId=None, channelIndex=0):
+            if sent:
+                raise OSError("radio gone")
+            sent.append(text)
+
+        self.radio.sendText = flaky_send
+        self.receive(text_packet("hi", to=BOT_NUM))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.tools.counters["messages_sent"], 1)
+        self.assertEqual(self.tools.counters["send_errors"], 1)
+
+    def test_ignores_an_empty_message(self):
+        self.receive(text_packet("   ", to=BOT_NUM))
+        self.assertEqual(self.model.requests, [])
+        self.assertEqual(self.radio.sent, [])
+
     def test_model_failure_sends_the_error_reply(self):
         self.model.script = [RuntimeError("down")]
         self.receive(text_packet("hi", to=BOT_NUM))
@@ -1123,6 +1288,13 @@ class MeshtasticEndToEndTest(QuietTestCase):
         self.assertEqual(self.tools.counters["model_errors"], 1)
         self.assertEqual(self.tools.counters["messages_sent"], 1)
         self.assertEqual(self.tools.counters["error_messages_sent"], 1)
+
+    def test_connection_events_are_logged(self):
+        bot_meshtastic.on_connection_lost(self.radio)
+        bot_meshtastic.on_connection_established(self.radio)
+        events = self.tools.recent_network_events()
+        self.assertIn("radio connected", events[0])
+        self.assertIn("radio disconnected", events[1])
 
     def test_network_events_and_counters_reach_the_model(self):
         self.receive(node_info_packet(2, "Carmel RPT", "CRM", role="ROUTER"))
@@ -1150,6 +1322,50 @@ class MeshtasticEndToEndTest(QuietTestCase):
         self.assertIn('"replies_sent":1', health)
         self.assertIn('"messages_sent":1', health)
         self.assertNotIn("error_messages_sent", health)
+
+
+class MeshtasticShouldAnswerTest(unittest.TestCase):
+    ME = {"id": "!e9d66b4e", "shortName": "CB", "longName": "Club Bot"}
+
+    def test_should_answer(self):
+        answer = bot_meshtastic.should_answer
+        with mock.patch.object(bot_meshtastic, "WATCHED_CHANNELS", ["#bot"]):
+            self.assertTrue(answer("hi", "", True, self.ME))
+            self.assertTrue(answer("ask @alice", "", True, self.ME))
+            self.assertFalse(answer("  ", "", True, self.ME))
+            self.assertTrue(answer("hi", "Bot", False, self.ME))
+            self.assertTrue(answer("@bot hi", "bot", False, self.ME))
+            self.assertTrue(answer("@CB @Club Bot hi", "bot", False, self.ME))
+            self.assertFalse(answer("@alice hi", "bot", False, self.ME))
+            self.assertFalse(answer("@bot tell @alice", "bot", False, self.ME))
+            self.assertTrue(answer("mail me at a@b.com", "bot", False, self.ME))
+            self.assertTrue(answer("@בוט מה נשמע", "LongFast", False, self.ME))
+            self.assertTrue(answer("@!e9d66b4e hi", "LongFast", False, self.ME))
+            self.assertTrue(answer("@club bot hi", "LongFast", False, self.ME))
+            self.assertFalse(answer("is the bot working", "LongFast", False, self.ME))
+            self.assertFalse(answer("@bots hi", "LongFast", False, self.ME))
+
+    def test_unnamed_primary_channel_is_named_after_the_preset(self):
+        radio = FakeMeshtastic()
+        radio.localNode.channels[0].settings.name = ""
+        self.assertEqual(MeshtasticTools(radio, "m").channel_name(0), "LongFast")
+        self.assertEqual(MeshtasticTools(radio, "m").channel_name(1), "channel 1")
+
+
+class MeshtasticCloseTest(QuietTestCase):
+    def test_closes_the_radio(self):
+        radio = mock.Mock()
+        self.assertTrue(bot_meshtastic.close_radio(radio, timeout=1))
+        radio.close.assert_called_once()
+
+    def test_gives_up_on_a_hung_disconnect(self):
+        import threading
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+        radio = mock.Mock(close=lambda: hang.wait(5))
+        started = time.time()
+        self.assertFalse(bot_meshtastic.close_radio(radio, timeout=0.2))
+        self.assertLess(time.time() - started, 2)
 
 
 class MeshtasticConnectTest(QuietTestCase):

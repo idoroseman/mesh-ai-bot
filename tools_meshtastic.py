@@ -5,7 +5,7 @@ from typing import Any, Dict, List
 
 from google.protobuf.json_format import MessageToDict
 from meshtastic.mesh_interface import MeshInterface
-from meshtastic.protobuf import channel_pb2
+from meshtastic.protobuf import channel_pb2, config_pb2
 
 from config import CONFIG
 from tools import MAX_LISTED_CONTACTS, TOOL_SPECS, MeshTools, format_age
@@ -33,6 +33,23 @@ DESCRIPTIONS = {
         "location, plus totals per type. Use this for any question about which nodes or repeaters exist, "
         "how many there are, or about one specific node."
     ),
+    "recent_network_events": (
+        "Activity log of what recently happened on the mesh, newest first: new nodes, node info, position "
+        "and telemetry reports, received messages and radio connects/disconnects. Only for questions about "
+        "recent activity; to list the nodes or repeaters on the network use list_contacts."
+    ),
+    "bot_health": (
+        "Health status of the bot and its radio: uptime, connection, firmware, battery, channel and air "
+        "utilization, radio settings, packet counters, noise floor and reply/error counts."
+    ),
+}
+
+# Packets other than text that go in the activity log, by what they report
+LOGGED_PORTS = {
+    "POSITION_APP": "position",
+    "TELEMETRY_APP": "telemetry",
+    "TRACEROUTE_APP": "traceroute",
+    "NEIGHBORINFO_APP": "neighbor info",
 }
 
 
@@ -65,18 +82,71 @@ class MeshtasticTools(MeshTools):
     """Live mesh data the model can look up to answer questions about the network and the bot."""
 
     specs = meshtastic_specs()
-    background_path = CONFIG["meshtastic_background_path"]
+    background_path = CONFIG.get("background_path", "")
 
     def __init__(self, meshtastic: MeshInterface, model_name: str):
         super().__init__(meshtastic, model_name)
+        # The library adds a node to its database before the bot sees the packet, so a node is new when
+        # it was not in the database at startup and has not announced itself since
+        self.known_nodes = set(getattr(meshtastic, "nodes", None) or {})
+        # Names from node info packets, for nodes the database has not named
+        self.names: Dict[str, str] = {}
 
     def node_name(self, node_id: str) -> str:
-        return (self.radio.nodes or {}).get(node_id, {}).get("user", {}).get("longName") or node_id
+        user = (self.radio.nodes or {}).get(node_id, {}).get("user", {})
+        return user.get("longName") or self.names.get(node_id) or node_id
+
+    def record_packet(self, packet: Dict[str, Any]) -> None:
+        """Put a packet that is not a text message in the activity log."""
+        decoded = packet.get("decoded", {})
+        portnum = decoded.get("portnum")
+        node_id = node_id_of(packet)
+        if portnum == "NODEINFO_APP":
+            user = decoded.get("user", {})
+            if user.get("longName"):
+                self.names[node_id] = user["longName"]
+            kind = "node info" if node_id in self.known_nodes else "new node"
+            self.known_nodes.add(node_id)
+            self.record(kind, f"from {self.node_name(node_id)}")
+        elif portnum in LOGGED_PORTS:
+            self.record(LOGGED_PORTS[portnum], f"from {self.node_name(node_id)}")
+
+    def heard_contacts(self) -> List[Dict[str, Any]]:
+        """The nodes the radio has heard, most recent first, for the status page."""
+        # Copied in one step: the status page reads this from its own thread while the radio adds nodes
+        nodes = [node for node in list((self.radio.nodes or {}).values()) if node.get("lastHeard")]
+        nodes.sort(key=lambda node: node["lastHeard"], reverse=True)
+        now = time.time()
+        rows = []
+        for node in nodes:
+            info = node.get("user", {})
+            metrics = node.get("deviceMetrics", {})
+            rows.append({
+                "name": info.get("longName") or f"!{node.get('num', 0):08x}",
+                "short": info.get("shortName", ""),
+                "type": node_kind(info),
+                "role": node_role(info),
+                "hops": node.get("hopsAway", "unknown"),
+                "snr": node.get("snr", ""),
+                "battery": metrics.get("batteryLevel", ""),
+                "heard": format_age(now - node["lastHeard"]) + " ago",
+            })
+        return rows
 
     def channel_name(self, index: int) -> str:
         channels = self.radio.localNode.channels or []
         name = channels[index].settings.name if index < len(channels) else ""
+        if not name and index == 0:
+            name = self.preset_name()
         return name or f"channel {index}"
+
+    def preset_name(self) -> str:
+        """The modem preset, written the way the apps name an unnamed primary channel: LONG_FAST -> LongFast."""
+        try:
+            preset = config_pb2.Config.LoRaConfig.ModemPreset.Name(self.radio.localNode.localConfig.lora.modem_preset)
+        except (AttributeError, ValueError):
+            return ""
+        return "".join(word.capitalize() for word in preset.split("_"))
 
     def link_test(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
         """How the user's message reached the bot; metadata is the received packet."""
@@ -169,9 +239,22 @@ class MeshtasticTools(MeshTools):
                 "role": node_role(user),
             },
         }
+        connected = getattr(self.radio, "isConnected", None)
+        if connected is not None:
+            health["radio_connected"] = connected.is_set()
+        metadata = getattr(self.radio, "metadata", None)
+        if metadata:
+            health["firmware"] = {
+                k: v for k, v in MessageToDict(metadata).items() if k in ("firmwareVersion", "hwModel", "role")
+            }
         # Battery, voltage, channel and air utilization and uptime, as the radio last reported them
         if node.get("deviceMetrics"):
             health["device"] = node["deviceMetrics"]
+        # Packets sent, received and relayed, bad packets and the noise floor, from the radio's own reports
+        if node.get("localStats"):
+            health["packets"] = node["localStats"]
+        if node.get("powerMetrics"):
+            health["power"] = node["powerMetrics"]
         lora = MessageToDict(self.radio.localNode.localConfig.lora)
         if lora:
             health["lora"] = lora

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block subtitle %}Repeater battery, voltage and temperature from the probe log{% endblock %}
+{% block subtitle %}Repeater battery, voltage, current and temperature from the probe log{% endblock %}
 
 {% block content %}
 <section class="filters" aria-label="Filters">
@@ -14,13 +14,15 @@
 </section>
 
 <section class="chart" id="chart-battery"><h2>Battery (mV)</h2></section>
-<section class="chart" id="chart-voltage"><h2>Voltage (V)</h2></section>
+<section class="chart" id="chart-voltage"><h2>Voltage — channel 1 (V)</h2></section>
+<section class="chart" id="chart-voltage_2"><h2>Voltage — channel 2 (V)</h2></section>
+<section class="chart" id="chart-current_2"><h2>Current — channel 2 (A)</h2></section>
 <section class="chart" id="chart-temperature"><h2>Temperature (°C)</h2></section>
 
 <section>
   <details id="table-view">
     <summary>Show the readings as a table</summary>
-    <table><thead><tr><th>time</th><th>repeater</th><th>battery mV</th><th>voltage V</th><th>temp °C</th></tr></thead><tbody></tbody></table>
+    <table><thead><tr><th>time</th><th>repeater</th><th>battery mV</th><th>voltage ch1 V</th><th>voltage ch2 V</th><th>current ch2 A</th><th>temp °C</th></tr></thead><tbody></tbody></table>
   </details>
 </section>
 {% endblock %}

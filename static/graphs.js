@@ -1,9 +1,11 @@
-// Repeater battery, voltage and temperature: one chart per measure on a shared time axis, one line per repeater.
+// One chart per measure and telemetry channel, one line per repeater.
 (() => {
   const SOURCE = document.currentScript.dataset.source;
   const METRICS = [
     { key: "battery", label: "Battery", unit: "mV", digits: 0 },
-    { key: "voltage", label: "Voltage", unit: "V", digits: 2 },
+    { key: "voltage", label: "Voltage (channel 1)", unit: "V", digits: 2 },
+    { key: "voltage_2", label: "Voltage (channel 2)", unit: "V", digits: 2 },
+    { key: "current_2", label: "Current (channel 2)", unit: "A", digits: 3 },
     { key: "temperature", label: "Temperature", unit: "°C", digits: 1 },
   ];
   const SLOTS = 8; // categorical palette size; more repeaters than this cannot be shown at once

@@ -5,7 +5,7 @@ from typing import Any, Awaitable, Callable, Dict, List
 
 from meshcore import EventType, MeshCore
 
-from bot import BOT_MENTIONS, MODEL_NAME, byte_len, count_sent, generate_bot_reply
+from bot import BOT_MENTIONS, MODEL_NAME, bot_names, byte_len, count_sent, generate_bot_reply, mentioned_names
 from config import CONFIG
 from map_upload import create_map_uploader
 from mqtt_observer import create_mqtt_observer
@@ -50,11 +50,8 @@ def should_answer(text: str, channel_name: str, is_dm: bool, bot_name: str = "")
     if is_dm:
         return True
     if normalize_channel(channel_name) in {normalize_channel(c) for c in MESHCORE_CHANNELS}:
-        bot_names = {token.lower().removeprefix("@").strip("[]") for token in BOT_MENTIONS}
-        if bot_name:
-            bot_names.add(bot_name.lower())
-        mentions = re.findall(r"(?<![\w@])@(?:\[([^\]\r\n]+)\]|([\w!][\w-]*))", text)
-        return all((bracketed or plain).lower() in bot_names for bracketed, plain in mentions)
+        names = bot_names(bot_name)
+        return all(name in names for name in mentioned_names(text))
     lowered = f" {text.lower()} "
     if bot_name and f"@[{bot_name.lower()}]" in lowered:
         return True

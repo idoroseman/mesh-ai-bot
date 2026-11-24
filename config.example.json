@@ -17,8 +17,6 @@
   "status_port": 8080,
   "status_host": "0.0.0.0",
 
-  "meshtastic_port": "/dev/ttyUSB0",
-  "meshtastic_ble": "",
 
   "max_message_bytes": 140,
   "max_reply_parts": 3,
@@ -29,7 +27,6 @@
   "error_reply": "The bot is online, but could not generate a reply right now.",
 
   "meshcore_background_path": "background_meshcore.md",
-  "meshtastic_background_path": "background_meshtastic.md",
   "max_background_chars": 12000,
 
   "max_tool_rounds": 3,
