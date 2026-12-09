@@ -7,7 +7,9 @@ __pycache__/
 # Runtime output
 repeater_telemetry.json
 repeater_telemetry.csv
+node_telemetry*.csv
 probe_power.py
 
 # Local secrets (repeater password, hosts)
-config.json
+config_meshcore_*.json
+config_meshtastic_*.json

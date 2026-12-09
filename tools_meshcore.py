@@ -25,7 +25,7 @@ def describe_contact(contact: Dict[str, Any], now: float) -> Dict[str, Any]:
 class MeshCoreTools(MeshTools):
     """Live mesh data the model can look up to answer questions about the network and the bot."""
 
-    background_path = CONFIG["meshcore_background_path"]
+    background_path = CONFIG.get("background_path", "")
 
     def __init__(self, meshcore: MeshCore, model_name: str, loop: asyncio.AbstractEventLoop | None = None):
         super().__init__(meshcore, model_name)

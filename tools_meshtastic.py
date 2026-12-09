@@ -96,23 +96,29 @@ class MeshtasticTools(MeshTools):
         user = (self.radio.nodes or {}).get(node_id, {}).get("user", {})
         return user.get("longName") or self.names.get(node_id) or node_id
 
+
+    def record_nodeinfo_packet(self, packet: Dict[str, Any]) -> None:
+        """Record a node info packet in the activity log."""
+        decoded = packet.get("decoded", {})
+        node_id = node_id_of(packet)
+        short_name = decoded.get("user", {}).get("shortName", "")
+        user = decoded.get("user", {})
+        if user.get("longName"):
+            self.names[node_id] = user["longName"]
+        kind = "node info" if node_id in self.known_nodes else "new node"
+        self.known_nodes.add(node_id)
+        self.record(kind, f"from {self.node_name(node_id)}({short_name})")
+
     def record_packet(self, packet: Dict[str, Any]) -> None:
         """Put a packet that is not a text message in the activity log."""
         decoded = packet.get("decoded", {})
         portnum = decoded.get("portnum")
         node_id = node_id_of(packet)
-        if portnum == "NODEINFO_APP":
-            user = decoded.get("user", {})
-            if user.get("longName"):
-                self.names[node_id] = user["longName"]
-            kind = "node info" if node_id in self.known_nodes else "new node"
-            self.known_nodes.add(node_id)
-            self.record(kind, f"from {self.node_name(node_id)}")
-        elif portnum in LOGGED_PORTS:
-            self.record(LOGGED_PORTS[portnum], f"from {self.node_name(node_id)}")
+        short_name = decoded.get("user", {}).get("shortName", "")
+        self.record(LOGGED_PORTS[portnum] if portnum in LOGGED_PORTS else portnum, f"from {self.node_name(node_id)} ({short_name})")
 
-    def heard_contacts(self) -> List[Dict[str, Any]]:
-        """The nodes the radio has heard, most recent first, for the status page."""
+    def heard_nodes(self) -> List[Dict[str, Any]]:
+        """Every node the radio has heard, most recent first, for the status page's nodes tab."""
         # Copied in one step: the status page reads this from its own thread while the radio adds nodes
         nodes = [node for node in list((self.radio.nodes or {}).values()) if node.get("lastHeard")]
         nodes.sort(key=lambda node: node["lastHeard"], reverse=True)
@@ -120,15 +126,24 @@ class MeshtasticTools(MeshTools):
         rows = []
         for node in nodes:
             info = node.get("user", {})
+            node_id = info.get("id") or f"!{node.get('num', 0):08x}"
             metrics = node.get("deviceMetrics", {})
+            position = node.get("position") or {}
+            has_position = position.get("latitude") or position.get("longitude")
             rows.append({
-                "name": info.get("longName") or f"!{node.get('num', 0):08x}",
+                "name": info.get("longName") or self.names.get(node_id) or node_id,
                 "short": info.get("shortName", ""),
+                "id": node_id,
                 "type": node_kind(info),
                 "role": node_role(info),
+                "hardware": info.get("hwModel", ""),
                 "hops": node.get("hopsAway", "unknown"),
                 "snr": node.get("snr", ""),
-                "battery": metrics.get("batteryLevel", ""),
+                "battery %": metrics.get("batteryLevel", ""),
+                # A reported 0 is shown; only a missing reading is left blank
+                "voltage": round(metrics["voltage"], 2) if "voltage" in metrics else "",
+                "channel util %": round(metrics["channelUtilization"], 1) if "channelUtilization" in metrics else "",
+                "location": f"{position.get('latitude', 0):.4f}, {position.get('longitude', 0):.4f}" if has_position else "",
                 "heard": format_age(now - node["lastHeard"]) + " ago",
             })
         return rows

@@ -14,10 +14,12 @@ from config import CONFIG
 from map_upload import ed25519_public_key, ed25519_sign, export_private_key, split_packet
 
 # Publish what the radio hears to an observer broker such as MeshMapper's; needs the radio to export its private key
-MQTT_SERVER = CONFIG.get("meshcore_mqtt_server", "mqtt.meshmapper.net")
-MQTT_PORT = CONFIG.get("meshcore_mqtt_port", 443)
+# Set in the config's "mqtt" section
+MQTT = CONFIG.get("mqtt", {}) or {}
+MQTT_SERVER = MQTT.get("server", "mqtt.meshmapper.net")
+MQTT_PORT = MQTT.get("port", 443)
 # The region code the broker files this observer under, e.g. "TLV"; it must match the MeshMapper region
-MQTT_IATA = CONFIG.get("meshcore_mqtt_iata", "").upper()
+MQTT_IATA = MQTT.get("iata", "").upper()
 
 CLIENT_VERSION = "mesh-ai-bot/1.0"
 TOKEN_SECONDS = 3600
@@ -163,7 +165,7 @@ class MqttObserver:
 
 async def create_mqtt_observer(meshcore: MeshCore) -> MqttObserver | None:
     if not MQTT_IATA:
-        print("MQTT observer disabled, set meshcore_mqtt_iata to your MeshMapper region code")
+        print("MQTT observer disabled, set mqtt.iata to your MeshMapper region code")
         return None
     private_key = await export_private_key(meshcore, "MQTT observer")
     if private_key is None:

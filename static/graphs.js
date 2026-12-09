@@ -1,13 +1,18 @@
-// One chart per measure and telemetry channel, one line per repeater.
+// One chart per measure, one line per node or repeater.
 (() => {
   const SOURCE = document.currentScript.dataset.source;
-  const METRICS = [
+  // The charts, from the page: key in the readings, label, unit and digits. A page from a bot started before
+  // the list was passed in has none, and gets the repeater probe's charts it was made for
+  const REPEATER_METRICS = [
     { key: "battery", label: "Battery", unit: "mV", digits: 0 },
     { key: "voltage", label: "Voltage (channel 1)", unit: "V", digits: 2 },
     { key: "voltage_2", label: "Voltage (channel 2)", unit: "V", digits: 2 },
     { key: "current_2", label: "Current (channel 2)", unit: "A", digits: 3 },
     { key: "temperature", label: "Temperature", unit: "°C", digits: 1 },
   ];
+  const METRICS = document.currentScript.dataset.metrics
+    ? JSON.parse(document.currentScript.dataset.metrics)
+    : REPEATER_METRICS;
   const SLOTS = 8; // categorical palette size; more repeaters than this cannot be shown at once
   const DEFAULT_SELECTED = 1;
   const DIRECT_LABEL_LIMIT = 4;
@@ -85,7 +90,7 @@
     return ticks;
   }
 
-  // A line breaks where readings stop for more than three usual probe intervals
+  // A line breaks where readings stop for more than three usual intervals between readings
   function gapLimit(points) {
     const gaps = points.slice(1).map((p, i) => p.t - points[i].t).sort((a, b) => a - b);
     return gaps.length ? Math.max(gaps[Math.floor(gaps.length / 2)] * 3, 600000) : Infinity;
@@ -294,6 +299,6 @@
       render();
     })
     .catch((error) => {
-      document.getElementById("chart-battery").append(`Could not load the readings: ${error}`);
+      document.querySelector(".chart").append(`Could not load the readings: ${error}`);
     });
 })();

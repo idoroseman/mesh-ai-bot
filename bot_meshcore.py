@@ -9,21 +9,33 @@ from bot import BOT_MENTIONS, MODEL_NAME, bot_names, byte_len, count_sent, gener
 from config import CONFIG
 from map_upload import create_map_uploader
 from mqtt_observer import create_mqtt_observer
-from repeater_telemetry import history, latest_rows, probe_forever
+from repeater_telemetry import METRICS, history, latest_rows, probe_forever
 from status_server import STATUS_PORT, StatusServer
 from tools_meshcore import MeshCoreTools
 
-# All settings live in config.json
-MESHCORE_PORT = CONFIG["meshcore_port"]  # e.g. /dev/cu.usbmodem1101 or COM16
-# The radio's Bluetooth address, or part of its name such as "MeshCore-Bot"; when set, it is used instead of the serial port
-MESHCORE_BLE = CONFIG.get("meshcore_ble", "")
-MESHCORE_DEBUG = CONFIG["meshcore_debug"]
+# Settings come from the file named by --config, e.g. config_meshcore_915. The radio is in its "device" section:
+# "connection" is "serial" or "ble", "serial" the port and "ble" the Bluetooth address
+DEVICE = CONFIG.get("device", {}) or {}
+# e.g. /dev/serial/by-id/usb-Heltec_..., /dev/cu.usbmodem1101 or COM16
+MESHCORE_PORT = DEVICE.get("serial", "")
+# The radio's Bluetooth address, or part of its name such as "MeshCore-Bot"
+MESHCORE_BLE = DEVICE.get("ble", "")
+# The radio's Bluetooth PIN, used to pair when the Pi has no pairing with it (e.g. after a Bluetooth reset)
+MESHCORE_BLE_PIN = str(DEVICE["pin"]) if DEVICE.get("pin") else None
+# The connection named in the config is the one used; without one, Bluetooth wins when it is set
+CONNECTION = DEVICE.get("connection", "").lower()
+if CONNECTION == "serial":
+    MESHCORE_BLE = ""
+elif CONNECTION == "ble":
+    MESHCORE_PORT = ""
+MESHCORE_DEBUG = CONFIG.get("meshcore_debug", False)
 # The bot answers these channels unless another user is mentioned; elsewhere only a bot mention
-MESHCORE_CHANNELS = CONFIG.get("meshcore_channels", ["#bot"])
+MESHCORE_CHANNELS = CONFIG.get("channels", ["#bot"])
 # Upload the repeaters the radio hears to map.meshcore.io; needs the radio to allow exporting its private key
 MESHCORE_MAP_UPLOAD = CONFIG.get("meshcore_map_upload", False)
 # Report the packets the radio hears to MeshMapper's MQTT broker as an observer; also needs the key export
-MESHCORE_MQTT_OBSERVER = CONFIG.get("meshcore_mqtt_observer", False)
+MQTT = CONFIG.get("mqtt", {}) or {}
+MESHCORE_MQTT_OBSERVER = MQTT.get("observer", False)
 
 # MeshCore text payloads are limited to ~160 bytes, and Hebrew takes 2 bytes per character.
 MAX_MESSAGE_BYTES = CONFIG["max_message_bytes"]
@@ -74,14 +86,14 @@ async def connect() -> MeshCore | None:
     """Connect to the companion radio over Bluetooth if a device is set, otherwise over the serial port."""
     if MESHCORE_BLE:
         print(f"Connecting to MeshCore device {MESHCORE_BLE} over Bluetooth...")
-        return await MeshCore.create_ble(MESHCORE_BLE, debug=MESHCORE_DEBUG)
+        return await MeshCore.create_ble(MESHCORE_BLE, pin=MESHCORE_BLE_PIN, debug=MESHCORE_DEBUG)
     return await MeshCore.create_serial(MESHCORE_PORT, debug=MESHCORE_DEBUG)
 
 
 
 async def main() -> int:
     if not MESHCORE_BLE and not MESHCORE_PORT:
-        print("Set meshcore_ble or meshcore_port in config.json to reach your MeshCore companion radio.")
+        print("Set device.serial or device.ble in the config to reach your MeshCore companion radio.")
         return 1
 
     # systemd stops the service with SIGTERM; cancel main so the radio is disconnected cleanly
@@ -214,7 +226,11 @@ async def main() -> int:
         meshcore.subscribe(EventType.DISCONNECTED, record_event("radio disconnected", lambda p: str(p.get("reason", "")))),
     ]
 
-    probe_task = asyncio.create_task(probe_forever(meshcore))
+    probe_requested = asyncio.Event()
+    probe_task = asyncio.create_task(probe_forever(meshcore, probe_requested))
+
+    def probe_now() -> None:
+        loop.call_soon_threadsafe(probe_requested.set)
 
     def status_extra() -> Dict[str, Any]:
         extra: Dict[str, Any] = {"repeaters": latest_rows(), "contacts": tools.heard_contacts()}
@@ -228,7 +244,7 @@ async def main() -> int:
             extra["map_upload"] = {"nodes_uploaded": len(map_uploader.seen)}
         return extra
 
-    status_server = StatusServer(tools, asyncio.get_running_loop(), status_extra, history, bot_name) if STATUS_PORT else None
+    status_server = StatusServer(tools, loop, status_extra, history, bot_name, probe_now=probe_now, metrics=METRICS) if STATUS_PORT else None
     if status_server:
         status_server.start()
     if map_uploader:

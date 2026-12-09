@@ -6,6 +6,9 @@ Run with: .venv/bin/python -m unittest -v
 import asyncio
 import json
 import os
+
+# The tests run against the example config, never a radio's own
+os.environ.setdefault("MESH_AI_BOT_CONFIG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.json"))
 import tempfile
 import time
 import unittest
@@ -22,6 +25,7 @@ import bot_meshcore
 import bot_meshtastic
 import map_upload
 import mqtt_observer
+import node_telemetry
 import repeater_telemetry
 import status_server
 import tools
@@ -258,6 +262,8 @@ class TextHelpersTest(unittest.TestCase):
     def test_each_network_has_its_own_background(self):
         meshcore = MeshCoreTools(FakeMeshCore(), "test-model")
         meshtastic = MeshtasticTools(SimpleNamespace(), "test-model")
+        # Each bot has its own config file; the tests share one, so the Meshtastic file is set here
+        meshtastic.background_path = "background_meshtastic.md"
         self.assertIn("meshcore.org.il", meshcore.background())
         self.assertNotIn("meshcore.org.il", meshtastic.background())
         with mock.patch.object(meshcore, "background_path", "missing.md"):
@@ -679,7 +685,8 @@ class StatusServerTest(QuietTestCase):
         self.extra = {"repeaters": [{"repeater": "Carmel RPT", "battery mV": "4069"}], "map_upload": {}}
         telemetry = lambda: [{"name": "Carmel RPT", "points": [{"t": 1, "battery": 4069.0, "voltage": None, "temperature": 30.0}]}]
         self.server = status_server.StatusServer(
-            self.tools, asyncio.get_running_loop(), lambda: self.extra, telemetry, "ClubBot"
+            self.tools, asyncio.get_running_loop(), lambda: self.extra, telemetry, "ClubBot",
+            metrics=repeater_telemetry.METRICS,
         )
         self.client = self.server.app.test_client()
 
@@ -720,6 +727,23 @@ class StatusServerTest(QuietTestCase):
         # Never heard from, so not listed
         self.assertNotIn("Carmel RPT", page)
 
+    async def test_probe_action_requests_work_and_returns_to_repeaters(self):
+        request_probe = mock.Mock()
+        self.server.probe_now = request_probe
+        self.assertIn("Probe now", await self.text("/repeaters"))
+        self.assertNotIn("Probe now", await self.text("/events"))
+        self.assertEqual((await self.get("/repeaters/probe")).status_code, 405)
+        request_probe.assert_not_called()
+        response = await asyncio.to_thread(self.client.post, "/repeaters/probe")
+        self.assertEqual(response.status_code, 303)
+        request_probe.assert_called_once_with()
+        self.assertIn("Probe requested", await self.text(response.headers["Location"]))
+
+    async def test_probe_action_is_unavailable_without_a_worker(self):
+        self.assertNotIn("Probe now", await self.text("/repeaters"))
+        response = await asyncio.to_thread(self.client.post, "/repeaters/probe")
+        self.assertEqual(response.status_code, 404)
+
     async def test_events_tab_does_not_ask_the_radio(self):
         async def broken():
             raise AssertionError("radio queried")
@@ -751,6 +775,8 @@ class StatusServerTest(QuietTestCase):
         self.assertEqual((await self.get("/static/graphs.js")).status_code, 200)
         body = (await self.get("/api/telemetry")).get_json()
         self.assertEqual(body[0]["points"][0]["battery"], 4069.0)
+        self.assertIn('id="chart-battery"', page)
+        self.assertIn("Battery (mV)", page)
 
     async def test_no_graphs_tab_without_telemetry(self):
         server = status_server.StatusServer(self.tools, asyncio.get_running_loop())
@@ -767,6 +793,32 @@ class StatusServerTest(QuietTestCase):
         self.assertEqual(body["health"]["model"], "test-model")
         await asyncio.to_thread(self.server.stop)
         self.assertFalse(self.server.thread.is_alive())
+
+
+class RepeaterProbeTest(QuietTestCase):
+    async def test_manual_request_wakes_the_periodic_worker(self):
+        requested = asyncio.Event()
+        written = asyncio.Queue()
+        contact = {"type": 2, "adv_name": "Test RPT"}
+        probe = mock.AsyncMock(return_value={"repeater": "Test RPT"})
+        with (
+            mock.patch.object(repeater_telemetry, "PROBE_REPEATERS", []),
+            mock.patch.object(repeater_telemetry, "PROBE_INTERVAL_SECONDS", 3600),
+            mock.patch.object(repeater_telemetry, "probe_repeater", probe),
+            mock.patch.object(repeater_telemetry, "write_probe_row", side_effect=lambda *args: written.put_nowait(args)),
+        ):
+            worker = asyncio.create_task(repeater_telemetry.probe_forever(
+                SimpleNamespace(contacts={"key": contact}), requested
+            ))
+            try:
+                await asyncio.wait_for(written.get(), 1)
+                requested.set()
+                await asyncio.wait_for(written.get(), 1)
+                self.assertEqual(probe.await_count, 2)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
 
 
 class LatestRowsTest(unittest.TestCase):
@@ -840,7 +892,7 @@ class BotEndToEndTest(QuietTestCase):
             mock.patch.object(bot_meshcore, "STATUS_PORT", 0),
             mock.patch.object(bot_meshcore, "MESHCORE_CHANNELS", ["bot-il"]),
             mock.patch.object(bot_meshcore, "PART_DELAY_SECONDS", 0),
-            mock.patch.object(bot_meshcore, "probe_forever", lambda meshcore: asyncio.sleep(3600)),
+            mock.patch.object(bot_meshcore, "probe_forever", lambda meshcore, requested: asyncio.sleep(3600)),
             mock.patch.object(bot_meshcore.MeshCore, "create_serial", create_serial),
             mock.patch.object(bot, "ollama_client", self.model),
         ):
@@ -1102,14 +1154,24 @@ class MeshtasticToolsTest(QuietTestCase):
         self.radio.isConnected.clear()
         self.assertFalse(self.tools.bot_health()["radio_connected"])
 
-    def test_heard_contacts_lists_heard_nodes_most_recent_first(self):
-        self.radio.nodes["!00000002"]["deviceMetrics"] = {"batteryLevel": 70}
-        rows = self.tools.heard_contacts()
+    def test_heard_nodes_lists_heard_nodes_most_recent_first(self):
+        self.radio.nodes["!00000002"]["deviceMetrics"] = {"batteryLevel": 70, "voltage": 4.0123, "channelUtilization": 7.25}
+        rows = self.tools.heard_nodes()
+        # Weather was never heard
         self.assertEqual([r["name"] for r in rows], ["ClubBot", "Carmel RPT", "4X1ABC"])
         self.assertEqual(rows[1], {
-            "name": "Carmel RPT", "short": "CRM", "type": "repeater", "role": "router_late",
-            "hops": "unknown", "snr": "", "battery": 70, "heard": "1m ago",
+            "name": "Carmel RPT", "short": "CRM", "id": "!00000002", "type": "repeater", "role": "router_late",
+            "hardware": "", "hops": "unknown", "snr": "", "battery %": 70, "voltage": 4.01, "channel util %": 7.2,
+            "location": "", "heard": "1m ago",
         })
+        self.assertEqual(rows[2]["location"], "32.0800, 34.7800")
+        # A quiet channel reads 0, not blank; a node that sent no metrics stays blank
+        self.radio.nodes["!00000002"]["deviceMetrics"]["channelUtilization"] = 0.0
+        self.assertEqual(self.tools.heard_nodes()[1]["channel util %"], 0.0)
+        self.assertEqual(rows[2]["channel util %"], "")
+        self.assertEqual(rows[2]["hardware"], "TBEAM")
+        # Every row has the same columns, which the table takes from the first row
+        self.assertTrue(all(row.keys() == rows[0].keys() for row in rows))
 
     def test_record_packet_tells_new_nodes_from_known_ones(self):
         # Started after setUp filled the radio's database, so Carmel RPT is known
@@ -1134,19 +1196,25 @@ class MeshtasticStatusPageTest(QuietTestCase):
         self.radio.add_node(2, "Carmel RPT", "CRM", {"role": "ROUTER"}, lastHeard=int(time.time()) - 60)
         self.tools = MeshtasticTools(self.radio, "test-model")
         self.tools.record_packet(node_info_packet(9, "Newcomer", "NEW"))
-        server = status_server.StatusServer(self.tools, None, lambda: {"contacts": self.tools.heard_contacts()}, None, "ClubBot")
+        server = status_server.StatusServer(self.tools, None, lambda: {"nodes": self.tools.heard_nodes()}, None, "ClubBot")
         self.client = server.app.test_client()
 
     def test_pages_show_health_contacts_and_events(self):
         body = self.client.get("/api/status").get_json()
         self.assertEqual(body["health"]["radio"]["name"], "ClubBot")
         self.assertIn("new node from Newcomer", body["events"][0])
-        self.assertEqual(body["extra"]["contacts"][1]["name"], "Carmel RPT")
-        for path, expected in (("/", "test-model"), ("/radio", "EU_868"), ("/contacts", "Carmel RPT"), ("/events", "Newcomer")):
+        self.assertEqual(body["extra"]["nodes"][1]["name"], "Carmel RPT")
+        for path, expected in (("/", "test-model"), ("/radio", "EU_868"), ("/nodes", "Carmel RPT"), ("/events", "Newcomer")):
             response = self.client.get(path)
             self.assertEqual(response.status_code, 200, path)
             self.assertIn(expected, response.get_data(as_text=True), path)
         self.assertEqual(self.client.get("/graphs").status_code, 404)
+
+    def test_nodes_tab_shows_before_any_node_is_heard(self):
+        server = status_server.StatusServer(self.tools, None, lambda: {"nodes": []}, None, "ClubBot")
+        client = server.app.test_client()
+        self.assertIn('href="/nodes"', client.get("/").get_data(as_text=True))
+        self.assertIn("Nothing to show", client.get("/nodes").get_data(as_text=True))
 
     def test_port_comes_from_the_status_section(self):
         with mock.patch.dict(status_server.CONFIG, {"status": {"port": 8081}}):
@@ -1324,6 +1392,43 @@ class MeshtasticEndToEndTest(QuietTestCase):
         self.assertNotIn("error_messages_sent", health)
 
 
+class NodeTelemetryTest(unittest.TestCase):
+    @staticmethod
+    def packet(group, metrics):
+        return {"decoded": {"portnum": "TELEMETRY_APP", "telemetry": {"time": 1, group: metrics}}}
+
+    def test_logs_wanted_nodes_and_groups_history_by_node(self):
+        log = node_telemetry.log_packet
+        device = self.packet("deviceMetrics", {"batteryLevel": 87, "voltage": 4.02, "channelUtilization": 3.5})
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "t.csv")
+            self.assertTrue(log(device, "UB-R", "UBR", "!11223344", path, ["ub-r"]))
+            self.assertTrue(log(self.packet("environmentMetrics", {"temperature": 21.5}), "x", "UBR", "!1", path, ["UBR"]))
+            self.assertTrue(log(device, "Other", "OT", "!aabbccdd", path, ["!aabbccdd"]))
+            self.assertFalse(log(device, "Other", "OT", "!aabbccdd", path, ["ub-r"]))
+            self.assertFalse(log(self.packet("localStats", {"numPacketsTx": 5}), "UB-R", "UBR", "!11223344", path, []))
+            series = node_telemetry.history(path)
+        self.assertEqual([s["name"] for s in series], ["Other", "UB-R", "x"])
+        point = series[1]["points"][0]
+        self.assertEqual((point["battery_level"], point["voltage"], point["temperature"]), (87.0, 4.02, None))
+        self.assertEqual(series[2]["points"][0]["temperature"], 21.5)
+
+    def test_every_node_is_logged_when_none_are_named(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "t.csv")
+            self.assertTrue(node_telemetry.log_packet(self.packet("deviceMetrics", {"batteryLevel": 50}), "A", "", "!1", path, []))
+        self.assertEqual(node_telemetry.history(os.path.join(folder, "missing.csv")), [])
+
+    def test_bot_logs_telemetry_packets(self):
+        radio = FakeMeshtastic()
+        with mock.patch.object(bot_meshtastic, "tools", MeshtasticTools(radio, "m")), \
+                mock.patch.object(node_telemetry, "log_packet", return_value=True) as log:
+            packet = {"from": 0x11223344, **self.packet("deviceMetrics", {"batteryLevel": 80})}
+            bot_meshtastic.on_receive_packet(packet, radio)
+        log.assert_called_once()
+        self.assertEqual(log.call_args.args[3], "!11223344")
+
+
 class MeshtasticShouldAnswerTest(unittest.TestCase):
     ME = {"id": "!e9d66b4e", "shortName": "CB", "longName": "Club Bot"}
 
@@ -1344,6 +1449,14 @@ class MeshtasticShouldAnswerTest(unittest.TestCase):
             self.assertTrue(answer("@club bot hi", "LongFast", False, self.ME))
             self.assertFalse(answer("is the bot working", "LongFast", False, self.ME))
             self.assertFalse(answer("@bots hi", "LongFast", False, self.ME))
+
+    def test_watched_channel_by_index(self):
+        answer = bot_meshtastic.should_answer
+        with mock.patch.object(bot_meshtastic, "WATCHED_CHANNELS", [1]):
+            self.assertTrue(answer("hi", "channel 1", False, self.ME, 1))
+            self.assertTrue(answer("hi", "Club", False, self.ME, 1))
+            self.assertFalse(answer("hi", "LongFast", False, self.ME, 0))
+            self.assertTrue(answer("@bot hi", "LongFast", False, self.ME, 0))
 
     def test_unnamed_primary_channel_is_named_after_the_preset(self):
         radio = FakeMeshtastic()
@@ -1400,7 +1513,7 @@ class StartupTest(QuietTestCase):
             self.assertEqual(await bot_meshcore.main(), 1)
 
     async def test_main_reports_a_bluetooth_device_that_is_not_found(self):
-        async def create_ble(address, debug=False):
+        async def create_ble(address, pin=None, debug=False):
             raise ConnectionError("Failed to connect to device")
 
         with mock.patch.object(bot_meshcore, "MESHCORE_BLE", "MeshCore-Bot"), mock.patch.object(
@@ -1422,7 +1535,7 @@ class MeshCoreConnectTest(QuietTestCase):
             bot_meshcore.MeshCore, "create_ble"
         ) as ble, mock.patch.object(bot_meshcore.MeshCore, "create_serial") as serial:
             self.assertIs(await bot_meshcore.connect(), ble.return_value)
-        ble.assert_awaited_once_with("MeshCore-Bot", debug=bot_meshcore.MESHCORE_DEBUG)
+        ble.assert_awaited_once_with("MeshCore-Bot", pin=bot_meshcore.MESHCORE_BLE_PIN, debug=bot_meshcore.MESHCORE_DEBUG)
         serial.assert_not_called()
 
 

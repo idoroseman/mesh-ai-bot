@@ -1,36 +1,44 @@
 {
-  "ollama_host": "http://localhost:11434",
-  "model_name": "gemma4:latest",
-
-  "meshcore_port": "/dev/ttyACM0",
-  "meshcore_ble": "",
+  "ai": {
+    "ollama_host": "http://localhost:11434",
+    "model_name": "gemma4:latest"
+  },
+  "device": {
+    "connection": "serial",
+    "serial": "/dev/serial/by-id/usb-<your radio>-if00",
+    "ble": "",
+    "pin": "123456"
+  },
+  "bot": {
+    "max_message_bytes": 140,
+    "max_reply_parts": 3,
+    "part_delay_seconds": 3,
+    "bot_language": "English",
+    "error_reply": "The bot is online, but could not generate a reply right now.",
+    "background_path": "background_meshcore.md",
+    "max_background_chars": 12000
+  },
   "meshcore_debug": false,
   "meshcore_map_upload": false,
-  "meshcore_mqtt_observer": false,
-  "meshcore_mqtt_iata": "",
-  "meshcore_channels": ["#bot"],
-  "meshcore_repeater_password": "",
-  "meshcore_probe_repeaters": [],
-  "meshcore_probe_interval_seconds": 3600,
-  "meshcore_probe_file": "repeater_telemetry.jsonl",
-
-  "status_port": 8080,
-  "status_host": "0.0.0.0",
-
-
-  "max_message_bytes": 140,
-  "max_reply_parts": 3,
-  "part_delay_seconds": 3,
-
-  "bot_language": "English",
-  "bot_mentions": ["@bot", "@בוט"],
-  "error_reply": "The bot is online, but could not generate a reply right now.",
-
-  "meshcore_background_path": "background_meshcore.md",
-  "max_background_chars": 12000,
-
-  "max_tool_rounds": 3,
-  "max_tool_result_chars": 3000,
+  "mentions": ["@bot", "@בוט"],
+  "channels": ["#bot"],
+  "tools": {
+    "max_tool_rounds": 3,
+    "max_tool_result_chars": 3000
+  },
+  "status": {
+    "port": 8080,
+    "host": "0.0.0.0"
+  },
+  "mqtt": {
+    "observer": false,
+    "iata": ""
+  },
+  "probe_repeaters": [
+    { "name": "My Repeater", "password": "" }
+  ],
+  "probe_interval_seconds": 3600,
+  "probe_file": "repeater_telemetry.csv",
   "max_listed_contacts": 25,
   "max_network_events": 100
 }

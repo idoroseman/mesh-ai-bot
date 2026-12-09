@@ -5,6 +5,14 @@
 
 {% block content %}
 <section>
+{% if tab == "repeaters" and can_probe %}
+  <form method="post" action="{{ url_for('probe_repeaters') }}">
+    <button class="link-button" type="submit">Probe now</button>
+  </form>
+  {% if request.args.get("probe") == "requested" %}
+  <p role="status">Probe requested. A probe already in progress will continue. Readings appear as repeaters respond; this page refreshes every 30s.</p>
+  {% endif %}
+{% endif %}
 {% if tab == "bot" %}
   <div class="tiles">
     <div class="tile"><span>Radio</span><b class="{{ 'ok' if health.radio_connected else 'bad' }}">{{ "connected" if health.radio_connected else "disconnected" }}</b></div>
@@ -36,13 +44,15 @@
 {% elif rows is mapping %}
   <table>{% for key, value in rows.items() %}<tr><th>{{ key }}</th><td>{{ value }}</td></tr>{% endfor %}</table>
 
+{% elif not rows %}
+  <p class="muted">Nothing to show.</p>
+
 {% else %}
   <p>{{ rows|length }} items</p>
   <table>
     <tr>{% for column in rows[0] %}<th>{{ column }}</th>{% endfor %}</tr>
     {% for row in rows %}<tr>{% for column in rows[0] %}<td>{{ row.get(column, "") }}</td>{% endfor %}</tr>{% endfor %}
   </table>
-  {% if not rows %}<p class="muted">No data available.</p>{% endif %}
 {% endif %}
 </section>
 {% endblock %}

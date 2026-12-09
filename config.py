@@ -50,5 +50,10 @@ def load_config(path: str = CONFIG_PATH) -> dict:
         raise SystemExit(f"Config file not found: {path}")
 
 
-CONFIG_FILE = config_path_from_argv(sys.argv) or CONFIG_PATH
+# --config on the command line, else MESH_AI_BOT_CONFIG (the tests use it), else config.json
+CONFIG_FILE = (
+    config_path_from_argv(sys.argv)
+    or (resolve_config_path(os.environ["MESH_AI_BOT_CONFIG"]) if os.environ.get("MESH_AI_BOT_CONFIG") else None)
+    or CONFIG_PATH
+)
 CONFIG = load_config(CONFIG_FILE)

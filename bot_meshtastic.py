@@ -47,16 +47,26 @@ from pubsub import pub
 
 from bot import MODEL_NAME, bot_names, count_sent, generate_bot_reply, mentioned_names
 from config import CONFIG, CONFIG_FILE
+import node_telemetry
 from status_server import STATUS_PORT, StatusServer
 from tools_meshtastic import MeshtasticTools, node_id_of
 
-# Settings come from the file given with --config (e.g. config_meshtastic_430), one per radio
-DEVICE = CONFIG.get("device", {})
-MESHTASTIC_PORT = DEVICE.get("port", "")  # e.g. /dev/cu.usbmodem1101 or COM16
-# The radio's Bluetooth name or address, e.g. "Meshtastic_6b4e"; when set, it is used instead of the serial port
+# Settings come from the file given with --config (e.g. config_meshtastic_430), one per radio. The radio is in
+# its "device" section: "connection" is "serial" or "ble", "serial" the port and "ble" the Bluetooth address
+DEVICE = CONFIG.get("device", {}) or {}
+# e.g. /dev/serial/by-id/usb-Heltec_..., /dev/cu.usbmodem1101 or COM16
+MESHTASTIC_PORT = DEVICE.get("serial", "")
+# The radio's Bluetooth name or address, e.g. "Meshtastic_6b4e"
 MESHTASTIC_BLE = DEVICE.get("ble", "")
+# The connection named in the config is the one used; without one, Bluetooth wins when it is set
+CONNECTION = DEVICE.get("connection", "").lower()
+if CONNECTION == "serial":
+    MESHTASTIC_BLE = ""
+elif CONNECTION == "ble":
+    MESHTASTIC_PORT = ""
 
-# The bot answers every message on these channels unless another user is mentioned; elsewhere only a bot mention
+# The bot answers every message on these channels unless another user is mentioned; elsewhere only a bot mention.
+# A channel is given by its name, e.g. "#bot", or by its index on the radio, e.g. 1
 WATCHED_CHANNELS = CONFIG.get("channels", [])
 
 MAX_MESSAGE_BYTES = CONFIG["max_message_bytes"]
@@ -74,8 +84,14 @@ tools: MeshtasticTools | None = None
 REPLY_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reply")
 
 
-def normalize_channel(name: str) -> str:
-    return name.strip().lstrip("#").lower()
+def normalize_channel(name: str | int) -> str:
+    return str(name).strip().lstrip("#").lower()
+
+
+def is_watched(channel_name: str, channel_index: int | None = None) -> bool:
+    """Whether the channel is in the config's channels, given there by name or by index."""
+    watched = {normalize_channel(c) for c in WATCHED_CHANNELS}
+    return normalize_channel(channel_name) in watched or (channel_index is not None and str(channel_index) in watched)
 
 
 def mentions(text: str, long_name: str = "") -> list[str]:
@@ -88,7 +104,8 @@ def mentions(text: str, long_name: str = "") -> list[str]:
     return found + mentioned_names(text)
 
 
-def should_answer(text: str, channel_name: str, is_direct: bool, user: Dict[str, Any] | None = None) -> bool:
+def should_answer(text: str, channel_name: str, is_direct: bool, user: Dict[str, Any] | None = None,
+                  channel_index: int | None = None) -> bool:
     """Answer direct messages and watched channels, except channel messages mentioning someone else;
     on any other channel only messages mentioning the bot, e.g. '@bot', '@!e9d66b4e' or its short or long name.
     user is the radio's own user record, with its id, shortName and longName."""
@@ -99,7 +116,7 @@ def should_answer(text: str, channel_name: str, is_direct: bool, user: Dict[str,
     user = user or {}
     names = bot_names(user.get("id", ""), user.get("shortName", ""), user.get("longName", ""))
     found = mentions(text, user.get("longName", ""))
-    if normalize_channel(channel_name) in {normalize_channel(c) for c in WATCHED_CHANNELS}:
+    if is_watched(channel_name, channel_index):
         return all(name in names for name in found)
     return any(name in names for name in found)
 
@@ -137,37 +154,54 @@ def on_receive_packet(packet: Dict[str, Any], interface: MeshInterface) -> None:
         # Never the bot's own messages
         if packet.get("from") == my_num:
             return
-        if packet.get("decoded", {}).get("portnum") != "TEXT_MESSAGE_APP":
+        decoded = packet.get("decoded", {})
+        portnum = decoded.get("portnum")
+
+        if portnum == "TELEMETRY_APP":
+            log_telemetry(packet)
+        elif portnum == "NODEINFO_APP":
+            tools.record_nodeinfo_packet(packet)
+        elif portnum == "TEXT_MESSAGE_APP":
+            text = packet["decoded"].get("text", "")
+            sender = tools.node_name(node_id_of(packet))
+            # A message addressed to the bot's node is direct; anything else was sent to the channel
+            is_direct = packet.get("to") == my_num
+            channel_name = "direct" if is_direct else tools.channel_name(channel)
+            print(f"📥 Received on {channel_name} from {sender}: {text}")
+            # Who messages the bot privately is not shared with other users
+            if is_direct:
+                tools.record("direct message")
+            else:
+                tools.record("channel message", f"from {sender} on {channel_name}")
+            tools.counters["messages_received"] += 1
+
+            me = (interface.getMyNodeInfo() or {}).get("user", {}) or {"id": f"!{my_num:08x}"}
+            if not should_answer(text, channel_name, is_direct, me, channel):
+                return
+
+            metadata = {**packet, "user": sender, "channel": channel_name}
+            # On the channel the reply starts with a mention of the sender, written like the apps do: '@!<node id>'
+            mention = "" if is_direct else f"@{node_id_of(packet)} "
+            if is_direct:
+                send = lambda part: interface.sendText(text=part, destinationId=packet["from"])
+            else:
+                send = lambda part: interface.sendText(text=mention + part, channelIndex=channel)
+            REPLY_WORKER.submit(answer, text, metadata, MAX_MESSAGE_BYTES - len(mention), send)
+        else:
             tools.record_packet(packet)
-            return
-
-        text = packet["decoded"].get("text", "")
-        sender = tools.node_name(node_id_of(packet))
-        # A message addressed to the bot's node is direct; anything else was sent to the channel
-        is_direct = packet.get("to") == my_num
-        channel_name = "direct" if is_direct else tools.channel_name(channel)
-        print(f"📥 Received on {channel_name} from {sender}: {text}")
-        # Who messages the bot privately is not shared with other users
-        if is_direct:
-            tools.record("direct message")
-        else:
-            tools.record("channel message", f"from {sender} on {channel_name}")
-        tools.counters["messages_received"] += 1
-
-        me = (interface.getMyNodeInfo() or {}).get("user", {}) or {"id": f"!{my_num:08x}"}
-        if not should_answer(text, channel_name, is_direct, me):
-            return
-
-        metadata = {**packet, "user": sender, "channel": channel_name}
-        # On the channel the reply starts with a mention of the sender, written like the apps do: '@!<node id>'
-        mention = "" if is_direct else f"@{node_id_of(packet)} "
-        if is_direct:
-            send = lambda part: interface.sendText(text=part, destinationId=packet["from"])
-        else:
-            send = lambda part: interface.sendText(text=mention + part, channelIndex=channel)
-        REPLY_WORKER.submit(answer, text, metadata, MAX_MESSAGE_BYTES - len(mention), send)
     except Exception as exc:
         print(f"❌ Error processing packet: {exc!r}")
+
+
+def log_telemetry(packet: Dict[str, Any]) -> None:
+    """Write the node's readings to the telemetry log, for the graphs tab."""
+    node_id = node_id_of(packet)
+    user = (tools.radio.nodes or {}).get(node_id, {}).get("user", {})
+    try:
+        if node_telemetry.log_packet(packet, tools.node_name(node_id), user.get("shortName", ""), node_id):
+            print(f"📈 Telemetry logged from {tools.node_name(node_id)}")
+    except OSError as exc:
+        print(f"❌ Could not write the telemetry log: {exc!r}")
 
 
 def on_connection_lost(interface: MeshInterface) -> None:
@@ -214,7 +248,7 @@ def main() -> int:
 
     print(f"⚙️ Using config {CONFIG_FILE}")
     if not MESHTASTIC_BLE and not MESHTASTIC_PORT:
-        print(f"Set device.ble or device.port in {CONFIG_FILE} to reach your Meshtastic radio.")
+        print(f"Set device.serial or device.ble in {CONFIG_FILE} to reach your Meshtastic radio.")
         return 1
 
     interface = connect()
@@ -233,7 +267,11 @@ def main() -> int:
 
         if STATUS_PORT:
             name = local_user.get("longName", "")
-            status_server = StatusServer(tools, None, lambda: {"contacts": tools.heard_contacts()}, None, name)
+            status_server = StatusServer(
+                tools, None, lambda: {"nodes": tools.heard_nodes()},
+                node_telemetry.history if node_telemetry.ENABLED else None, name,
+                metrics=node_telemetry.METRICS,
+            )
             status_server.start()
         print("🟢 Listening for mesh messages... Press Ctrl+C to exit.")
         while True:

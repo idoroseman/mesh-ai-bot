@@ -1,6 +1,9 @@
 {
   "device": {
+    "connection": "serial",
+    "serial": "/dev/serial/by-id/usb-Espressif_Systems_seeed-xiao-s3_7C4FAD1AB984-if00",
     "ble": "7C:4F:AD:1A:B9:85"
+
   },
   "ai": {
     "ollama_host": "http://10.0.0.169:11434",
@@ -19,11 +22,20 @@
     "@bot",
     "@בוט"
   ],
+  "channels": [
+    4
+  ],
   "tools": {
     "max_tool_rounds": 3,
     "max_tool_result_chars": 3000
   },
   "status": {
     "port": 8081
+  },
+  "telemetry": {
+    "log_nodes": [
+      "GT-R"
+    ],
+    "log_file": "node_telemetry_915.csv"
   }
 }

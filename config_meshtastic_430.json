@@ -1,6 +1,8 @@
 {
   "device": {
-    "ble": "48:CA:43:3E:9E:3D"
+    "connection": "serial",
+    "serial": "/dev/serial/by-id/usb-Heltec_HT-n5262_A1E66C029B5BA72D-if00",
+    "ble": "C6:8D:E9:D6:6B:4E"
   },
   "ai": {
     "ollama_host": "http://10.0.0.169:11434",
@@ -20,10 +22,13 @@
     "@בוט"
   ],
   "channels": [
-    "#bot"
+   1
   ],
   "tools": {
     "max_tool_rounds": 3,
     "max_tool_result_chars": 3000
+  },
+  "status": {
+    "port": 8082
   }
 }

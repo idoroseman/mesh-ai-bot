@@ -1,0 +1,19 @@
+[Unit]
+Description=Meshtastic AI bot (430 MHz)
+After=network-online.target bluetooth.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=admin
+SupplementaryGroups=dialout
+WorkingDirectory=/home/admin/mesh-ai-bot
+ExecStart=/home/admin/mesh-ai-bot/.venv/bin/python -u bot_meshtastic.py --config config_meshtastic_430
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+# The radio accepts one BLE connection; drop it if the bot died without disconnecting (the leading "-" ignores errors)
+ExecStopPost=-/usr/bin/bluetoothctl disconnect C6:8D:E9:D6:6B:4E
+
+[Install]
+WantedBy=multi-user.target
